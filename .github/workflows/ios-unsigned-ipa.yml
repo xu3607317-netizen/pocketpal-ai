@@ -1,0 +1,161 @@
+name: Build Unsigned iOS IPA
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: unsigned-ipa
+  cancel-in-progress: false
+
+jobs:
+  build-ipa:
+    runs-on: macos-26
+    timeout-minutes: 150
+    env:
+      NODE_OPTIONS: '--max-old-space-size=8192'
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Select Xcode
+        run: |
+          sudo xcode-select -s /Applications/Xcode.app
+          xcodebuild -version
+          xcodebuild -showsdks | grep -i iphoneos || true
+
+      - name: Ensure Metal toolchain
+        run: |
+          xcrun -sdk iphoneos metal -v || xcodebuild -downloadComponent MetalToolchain
+          xcrun -sdk iphoneos metal -v
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22.21.0'
+
+      - name: Install Yarn
+        run: npm install -g yarn@1.22.22
+
+      - name: Install JS dependencies
+        run: yarn install --frozen-lockfile
+
+      - name: Restore enriched-markdown native assets
+        run: INIT_CWD="$GITHUB_WORKSPACE" node node_modules/react-native-enriched-markdown/postinstall.mjs
+
+      - name: Set up Ruby
+        uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: '3.2.3'
+          bundler-cache: true
+
+      - name: Write placeholder config files
+        run: |
+          mkdir -p ios/Config
+          cat > ios/Config/Env.xcconfig <<'EOF'
+          GOOGLE_WEB_CLIENT_ID = placeholder-google-web-client-id.apps.googleusercontent.com
+          REVERSED_GOOGLE_IOS_CLIENT_ID = com.googleusercontent.apps.placeholder-ios-client-id
+          EOF
+          cat > .env <<'EOF'
+          FIREBASE_FUNCTIONS_URL=https://placeholder.example.com
+          APPCHECK_DEBUG_TOKEN_ANDROID=
+          APPCHECK_DEBUG_TOKEN_IOS=
+          SUPABASE_URL=
+          SUPABASE_ANON_KEY=
+          PALSHUB_API_BASE_URL=https://palshub.ai
+          APP_URL=pocketpal://app
+          ENABLE_PALSHUB_INTEGRATION=false
+          ENABLE_AUTHENTICATION=false
+          ENABLE_OFFLINE_MODE=true
+          GOOGLE_IOS_CLIENT_ID=placeholder-ios-client-id.apps.googleusercontent.com
+          GOOGLE_WEB_CLIENT_ID=placeholder-google-web-client-id.apps.googleusercontent.com
+          EOF
+          cat > ios/GoogleService-Info.plist <<'EOF'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>API_KEY</key><string>AIzaSyPlaceholderKeyForBuildOnly0000</string>
+            <key>GCM_SENDER_ID</key><string>123456789012</string>
+            <key>PLIST_VERSION</key><string>1</string>
+            <key>BUNDLE_ID</key><string>ai.pocketpal</string>
+            <key>PROJECT_ID</key><string>pocketpal-placeholder</string>
+            <key>STORAGE_BUCKET</key><string>pocketpal-placeholder.appspot.com</string>
+            <key>IS_ADS_ENABLED</key><false/>
+            <key>IS_ANALYTICS_ENABLED</key><false/>
+            <key>IS_APPINVITE_ENABLED</key><true/>
+            <key>IS_GCM_ENABLED</key><true/>
+            <key>IS_SIGNIN_ENABLED</key><true/>
+            <key>GOOGLE_APP_ID</key><string>1:123456789012:ios:1234567890abcdef</string>
+          </dict>
+          </plist>
+          EOF
+
+      - name: Install CocoaPods dependencies
+        working-directory: ios
+        run: bundle exec pod install
+
+      - name: Build unsigned app
+        shell: bash
+        run: |
+          set -o pipefail
+          cd ios
+          xcodebuild \
+            -workspace PocketPal.xcworkspace \
+            -scheme PocketPal \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build \
+            ARCHS=arm64 \
+            ONLY_ACTIVE_ARCH=NO \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGN_STYLE=Manual \
+            DEVELOPMENT_TEAM="" \
+            2>&1 | tee ../build.log | tail -n 300
+
+      - name: Package IPA
+        if: success()
+        run: |
+          set -euo pipefail
+          APP="ios/build/Build/Products/Release-iphoneos/PocketPal.app"
+          ls -la "$APP"
+          rm -rf ipa_stage PocketPal-unsigned.ipa
+          mkdir -p ipa_stage/Payload
+          cp -R "$APP" ipa_stage/Payload/PocketPal.app
+          (cd ipa_stage && zip -qry ../PocketPal-unsigned.ipa Payload)
+          ls -lh PocketPal-unsigned.ipa
+          unzip -l PocketPal-unsigned.ipa | head -20
+          /usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" ipa_stage/Payload/PocketPal.app/Info.plist
+
+      - name: Upload IPA artifact
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: PocketPal-unsigned-ipa
+          path: PocketPal-unsigned.ipa
+          retention-days: 14
+
+      - name: Publish IPA or build log to Release
+        if: always()
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -e
+          TAG="ios-ipa-${{ github.run_number }}"
+          if [ -f PocketPal-unsigned.ipa ]; then
+            ASSET=PocketPal-unsigned.ipa
+            TITLE="PocketPal Unsigned IPA (run ${{ github.run_number }})"
+          else
+            [ -f build.log ] || echo "no build.log produced" > build.log
+            ASSET=build.log
+            TITLE="PocketPal Build Failed Log (run ${{ github.run_number }})"
+          fi
+          gh release create "$TAG" "$ASSET" --title "$TITLE" --notes "Automated build, run ${{ github.run_number }}" || true
